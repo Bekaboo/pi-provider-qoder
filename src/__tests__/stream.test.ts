@@ -1236,7 +1236,7 @@ describe("streamQoder response aggregation contract", () => {
   });
 
   it.each([false, true])(
-    "C13 preserves block identity after tag thinking insertion (API reasoning=%s)",
+    "C13 keeps mid-stream literal tags as text and preserves tool call identity (API reasoning=%s)",
     async (apiReasoning) => {
       const result = await run([
         ...(apiReasoning ? [{ reasoning_content: "api thought" }] : []),
@@ -1249,19 +1249,13 @@ describe("streamQoder response aggregation contract", () => {
       const done = result.events.find((event) => event.type === "done");
       expect(done?.message.content.filter((block) => block.type !== "toolCall")).toEqual([
         ...(apiReasoning ? [{ type: "thinking", thinking: "api thought" }] : []),
-        { type: "thinking", thinking: "tag thought" },
-        { type: "text", text: "before" },
-        { type: "text", text: "after" },
+        { type: "text", text: "before<thinking>tag thought</thinking>after" },
       ]);
       for (const event of result.snapshots) {
         if (event.type === "toolcall_start" || event.type === "toolcall_delta") {
           expect(event.partial.content[event.contentIndex]).toMatchObject({ type: "toolCall", id: a.id, name: a.name });
         }
       }
-      const first = result.snapshots.find((event) => event.type === "toolcall_start");
-      expect(
-        first?.partial.content.some((block) => block.type === "thinking" && block.thinking === "tag thought"),
-      ).toBe(false);
     },
   );
 

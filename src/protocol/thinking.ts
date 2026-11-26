@@ -89,6 +89,7 @@ export class ThinkingTagParser {
   private textBuffer = "";
   private inThinking = false;
   private thinkingExtracted = false;
+  private sawBodyText = false;
   private thinkingBlockIndex: number | null = null;
   private textBlockIndex: number | null = null;
   private lastTextBlockIndex: number | null = null;
@@ -147,6 +148,15 @@ export class ThinkingTagParser {
   }
 
   private processBeforeThinking(): void {
+    // Thinking tags are channel markers only at the head of the content
+    // stream (a leading block, whitespace prefix allowed). Once real answer
+    // text has begun, a literal `<thinking>` in prose or a code span must
+    // stay text, so stop scanning for tags entirely.
+    if (this.sawBodyText) {
+      this.thinkingExtracted = true;
+      return;
+    }
+
     // Find the first opener and first closer in the buffer.
     let bestOpenPos = -1;
     let bestOpenVariant: (typeof THINKING_TAG_VARIANTS)[number] | null = null;
@@ -167,8 +177,13 @@ export class ThinkingTagParser {
 
     // Opener comes first (or is the only tag): a real thinking block carried
     // in the content stream. Enter thinking mode; processInsideThinking will
-    // handle its closer.
+    // handle its closer. An opener after non-whitespace text is a literal
+    // mention, not a channel marker: emit the whole buffer as text.
     if (bestOpenVariant !== null && (bestCloseVariant === null || bestOpenPos < bestClosePos)) {
+      if (this.textBuffer.slice(0, bestOpenPos).trim().length > 0) {
+        this.thinkingExtracted = true;
+        return;
+      }
       if (bestOpenPos > 0) this.emitText(this.textBuffer.slice(0, bestOpenPos));
       this.textBuffer = this.textBuffer.slice(bestOpenPos + bestOpenVariant.open.length);
       this.activeEndTag = bestOpenVariant.close;
@@ -180,8 +195,13 @@ export class ThinkingTagParser {
     // opener was delivered via the separate `reasoning_content` channel (see
     // stream.ts), so there is no thinking block to close here. Drop it — and
     // the separator whitespace the model emits right after `</thinking>` — so
-    // it does not leak into visible text.
+    // it does not leak into visible text. Only at the head of the stream; a
+    // closer after real answer text is a literal mention and stays text.
     if (bestCloseVariant !== null) {
+      if (this.textBuffer.slice(0, bestClosePos).trim().length > 0) {
+        this.thinkingExtracted = true;
+        return;
+      }
       if (bestClosePos > 0) this.emitText(this.textBuffer.slice(0, bestClosePos));
       this.textBuffer = this.textBuffer.slice(bestClosePos + bestCloseVariant.close.length);
       if (this.textBuffer.startsWith("\n\n")) this.textBuffer = this.textBuffer.slice(2);
@@ -237,6 +257,7 @@ export class ThinkingTagParser {
 
   private emitText(text: string): void {
     if (!text) return;
+    if (text.trim().length > 0) this.sawBodyText = true;
     if (this.textBlockIndex === null) {
       this.textBlockIndex = this.output.content.length;
       this.output.content.push({ type: "text", text: "" });

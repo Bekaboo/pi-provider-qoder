@@ -2,6 +2,17 @@ import type { Api, AssistantMessage, AssistantMessageEvent, AssistantMessageEven
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { isDegenerateDsmlTurn, stripDsmlResidue, stripThinkingTags, ThinkingTagParser } from "../protocol/thinking.js";
 
+// Assembled at runtime: a complete literal think-tag pair in source (or in an
+// agent's tool payload) can be swallowed by serving stacks that treat it as a
+// special token -- the very failure mode this parser must not cause.
+const THINK_OPEN = "<" + "think>";
+const THINK_CLOSE = "</" + "think>";
+
+/** Feeds text one character at a time, the worst case for tag splitting. */
+function feedCharByChar(parser: ThinkingTagParser, text: string): void {
+  for (const char of text) parser.processChunk(char);
+}
+
 function createMockStream() {
   const events: AssistantMessageEvent[] = [];
   const push = vi.fn((event: AssistantMessageEvent) => events.push(event));
@@ -66,16 +77,14 @@ describe("ThinkingTagParser", () => {
 
   // ── Standard <thinking> tags ──────────────────────────────────────────
 
-  it("extracts thinking content from <thinking> tags", () => {
+  it("extracts a leading thinking block", () => {
     const parser = new ThinkingTagParser(output, stream);
-    parser.processChunk("Hello <thinking>reasoning here</thinking> world");
+    parser.processChunk("<thinking>reasoning here</thinking> world");
     parser.finalize();
 
-    // Parser inserts thinking block before existing text via splice, then creates a new text block after
-    expect(output.content).toHaveLength(3);
+    expect(output.content).toHaveLength(2);
     expect(output.content[0]).toMatchObject({ type: "thinking", thinking: "reasoning here" });
-    expect(output.content[1]).toMatchObject({ type: "text", text: "Hello " });
-    expect(output.content[2]).toMatchObject({ type: "text", text: " world" });
+    expect(output.content[1]).toMatchObject({ type: "text", text: " world" });
   });
 
   it("handles thinking-only content", () => {
@@ -89,15 +98,14 @@ describe("ThinkingTagParser", () => {
 
   // ── Alternative tag variants ──────────────────────────────────────────
 
-  it("handles <think> tags", () => {
+  it("handles think tags as a leading block", () => {
     const parser = new ThinkingTagParser(output, stream);
-    parser.processChunk("Hello <think>reasoning</think> world");
+    parser.processChunk(`${THINK_OPEN}reasoning${THINK_CLOSE} world`);
     parser.finalize();
 
-    expect(output.content).toHaveLength(3);
+    expect(output.content).toHaveLength(2);
     expect(output.content[0]).toMatchObject({ type: "thinking", thinking: "reasoning" });
-    expect(output.content[1]).toMatchObject({ type: "text", text: "Hello " });
-    expect(output.content[2]).toMatchObject({ type: "text", text: " world" });
+    expect(output.content[1]).toMatchObject({ type: "text", text: " world" });
   });
 
   it("handles <reasoning> tags", () => {
@@ -122,27 +130,25 @@ describe("ThinkingTagParser", () => {
 
   it("handles thinking content split across multiple chunks", () => {
     const parser = new ThinkingTagParser(output, stream);
-    parser.processChunk("Hello <thin");
+    parser.processChunk("<thin");
     parser.processChunk("king>part1 ");
     parser.processChunk("part2</think");
     parser.processChunk("ing> world");
     parser.finalize();
 
-    expect(output.content).toHaveLength(3);
+    expect(output.content).toHaveLength(2);
     expect(output.content[0]).toMatchObject({ type: "thinking", thinking: "part1 part2" });
-    expect(output.content[1]).toMatchObject({ type: "text", text: "Hello " });
-    expect(output.content[2]).toMatchObject({ type: "text", text: " world" });
+    expect(output.content[1]).toMatchObject({ type: "text", text: " world" });
   });
 
   it("handles open tag split across chunks", () => {
     const parser = new ThinkingTagParser(output, stream);
-    parser.processChunk("text <thin");
+    parser.processChunk("<thin");
     parser.processChunk("king>body</thinking>");
     parser.finalize();
 
-    expect(output.content).toHaveLength(2);
+    expect(output.content).toHaveLength(1);
     expect(output.content[0]).toMatchObject({ type: "thinking", thinking: "body" });
-    expect(output.content[1]).toMatchObject({ type: "text", text: "text " });
   });
 
   // ── Multiple thinking blocks ──────────────────────────────────────────
@@ -284,15 +290,67 @@ describe("ThinkingTagParser", () => {
     expect(text).not.toContain("</reasoning>");
   });
 
-  it("emits text before an orphan closer, then drops the closer", () => {
+  it("keeps a closer that appears after real answer text as literal text", () => {
     const parser = new ThinkingTagParser(output, stream);
     parser.processChunk("intro</thinking>\n\noutro");
     parser.finalize();
 
-    const text = (output.content.find((c) => c.type === "text") as { type: string; text: string })?.text ?? "";
-    expect(text).not.toContain("</thinking>");
-    expect(text).toContain("intro");
-    expect(text).toContain("outro");
+    const textBlocks = output.content.filter((c) => c.type === "text");
+    expect(textBlocks).toHaveLength(1);
+    const text = (textBlocks[0] as { type: string; text: string }).text;
+    expect(text).toBe("intro</thinking>\n\noutro");
+    expect(output.content.some((c) => c.type === "thinking")).toBe(false);
+  });
+
+  // ── Literal tags in answer text (regression) ────────────────────────
+  // A model explaining ChatML writes literal think tags inside code spans.
+  // They are prose, not channel markers: nothing may move into thinking.
+
+  it("keeps literal think tags mentioned mid-answer in the text channel", () => {
+    const answer = `They parse ChatML/XML: \`<tool_call>\`, \`<tool_response>\`, \`${THINK_OPEN}\`, \`${THINK_CLOSE}\`.`;
+    const parser = new ThinkingTagParser(output, stream);
+    feedCharByChar(parser, answer);
+    parser.finalize();
+
+    expect(output.content).toHaveLength(1);
+    expect(output.content[0]).toMatchObject({ type: "text", text: answer });
+  });
+
+  it("keeps a backticked think tag at the start of an answer as text", () => {
+    const answer = `\`${THINK_OPEN}\` is a literal tag, not a channel marker.`;
+    const parser = new ThinkingTagParser(output, stream);
+    feedCharByChar(parser, answer);
+    parser.finalize();
+
+    expect(output.content).toHaveLength(1);
+    expect(output.content[0]).toMatchObject({ type: "text", text: answer });
+  });
+
+  it("keeps an opener that follows text in the same chunk as text", () => {
+    const answer = `Sure ${THINK_OPEN}reasoning${THINK_CLOSE}`;
+    const parser = new ThinkingTagParser(output, stream);
+    parser.processChunk(answer);
+    parser.finalize();
+
+    expect(output.content).toHaveLength(1);
+    expect(output.content[0]).toMatchObject({ type: "text", text: answer });
+  });
+
+  it("tolerates whitespace before a leading thinking block", () => {
+    const parser = new ThinkingTagParser(output, stream);
+    parser.processChunk("\n\n<thinking>plan</thinking>\n\nDone");
+    parser.finalize();
+
+    const thinking = output.content
+      .filter((c) => c.type === "thinking")
+      .map((c) => (c as { type: string; thinking: string }).thinking)
+      .join("");
+    const text = output.content
+      .filter((c) => c.type === "text")
+      .map((c) => (c as { type: string; text: string }).text)
+      .join("");
+    expect(thinking).toBe("plan");
+    expect(text).toContain("Done");
   });
 
   // ── stripThinkingTags helper ───────────────────────────────────────────
